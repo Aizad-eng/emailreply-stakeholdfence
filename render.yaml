@@ -1,15 +1,13 @@
 services:
   - type: web
-    name: email-reply-bot
+    name: emailreply-stakeholdfence
     runtime: python
     buildCommand: pip install -r requirements.txt
-    startCommand: gunicorn app:app
+    startCommand: gunicorn app:app --timeout 120
     envVars:
       - key: ANTHROPIC_API_KEY
         sync: false
       - key: ATTIO_API_KEY
-        sync: false
-      - key: ATTIO_OWNER_ID
         sync: false
       - key: SLACK_WEBHOOK_URL
         sync: false

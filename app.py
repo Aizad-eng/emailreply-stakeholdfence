@@ -1,8 +1,14 @@
+"""Stakehold Fence Partners - Instantly reply bot.
+
+Instantly "reply_received" webhook -> Slack card (lead reply, sentiment, AI draft, Send / Edit & send / Dismiss)
+-> Attio (Stakehold Fencing Partners workspace) sync in the background.
+"""
 import os
 import json
 import re
 import time
-from datetime import datetime, timedelta, timezone
+import threading
+from datetime import datetime, timezone
 import requests
 import anthropic
 from flask import Flask, request, jsonify
@@ -15,26 +21,64 @@ app = Flask(__name__)
 # --- Config ---
 ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY")
 ATTIO_API_KEY = os.getenv("ATTIO_API_KEY")
-ATTIO_OWNER_ID = os.getenv("ATTIO_OWNER_ID")
 SLACK_WEBHOOK_URL = os.getenv("SLACK_WEBHOOK_URL")
 SLACK_BOT_TOKEN = os.getenv("SLACK_BOT_TOKEN")
 INSTANTLY_API_KEY = os.getenv("INSTANTLY_API_KEY")
-N8N_WEBHOOK_URL = os.getenv("N8N_WEBHOOK_URL")
-CALENDLY_API_KEY = os.getenv("CALENDLY_API_KEY")
-# Event type URIs from Calendly (found via GET /event_types)
-CALENDLY_O2E_EVENT_TYPE = os.getenv(
-    "CALENDLY_O2E_EVENT_TYPE",
-    "https://api.calendly.com/event_types/fcf75643-7fb6-4072-b1e0-5dba5ce49c1d",
+# Optional: if set, incoming webhooks must carry ?secret=<value> (or a "secret" field in the body).
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "")
+MODEL = os.getenv("CLAUDE_MODEL", "claude-haiku-4-5-20251001")
+
+# Any address whose domain contains one of these keywords is one of OUR mailboxes.
+OWN_DOMAIN_KEYWORDS = [k.strip().lower() for k in os.getenv("OWN_DOMAIN_KEYWORDS", "stakehold").split(",") if k.strip()]
+
+# Attio workspace members (Stakehold Fencing Partners). Deal owner = whoever's inbox sent the email.
+ATTIO_OWNER_GRIFFIN = os.getenv("ATTIO_OWNER_GRIFFIN", "ffce2b18-c9a6-4b1d-9524-4862bd0f995e")
+ATTIO_OWNER_JJ = os.getenv("ATTIO_OWNER_JJ", "56ef7b28-6a05-4500-a78d-83a5d97d3b13")
+ATTIO_DEAL_STAGE = os.getenv("ATTIO_DEAL_STAGE", "Hot Lead")
+ATTIO_SOURCING_CHANNEL = os.getenv("ATTIO_SOURCING_CHANNEL", "Outbound - Instantly Sequence")
+
+# Claude (drafts + own classification) and Slack (cards) are optional. With only INSTANTLY_API_KEY and
+# ATTIO_API_KEY set, the bot takes the reply status from Instantly's own lead labels and writes to Attio.
+claude = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY) if ANTHROPIC_API_KEY else None
+
+# Instantly webhook event -> Attio people.reply_status
+EVENT_STATUS = {
+    "lead_interested": "Interested",
+    "lead_meeting_booked": "Interested",
+    "lead_meeting_completed": "Interested",
+    "lead_closed": "Interested",
+    "lead_not_interested": "Not Interested",
+    "lead_out_of_office": "Out of Office",
+    "lead_wrong_person": "Wrong Person",
+    "lead_unsubscribed": "Unsubscribed",
+}
+
+# Replies already sent (prevents Slack retries from sending twice).
+_sent_replies = set()
+
+# Attio people.reply_status options this bot writes.
+STATUSES = ["Interested", "Not Now", "Not Interested", "Wrong Person", "Out of Office", "Unsubscribed"]
+# These never overwrite a status a person already has.
+SOFT_STATUSES = {"Out of Office"}
+STATUS_EMOJI = {
+    "Interested": ":large_green_circle:", "Not Now": ":large_yellow_circle:",
+    "Not Interested": ":red_circle:", "Wrong Person": ":white_circle:",
+    "Out of Office": ":white_circle:", "Unsubscribed": ":red_circle:",
+}
+
+_FREE_MAIL = {
+    "gmail.com", "yahoo.com", "hotmail.com", "outlook.com", "aol.com", "icloud.com", "me.com", "mac.com",
+    "live.com", "msn.com", "comcast.net", "att.net", "sbcglobal.net", "bellsouth.net", "verizon.net",
+    "cox.net", "charter.net", "earthlink.net", "protonmail.com", "proton.me", "ymail.com", "rocketmail.com",
+    "frontier.com", "windstream.net", "centurylink.net", "embarqmail.com", "mail.com", "gmx.com", "zoho.com",
+}
+
+_AUTO_REPLY_RE = re.compile(
+    r"(out of (the )?office|away from (the|my) office|on vacation|on holiday|auto(matic)?[- ]?reply|"
+    r"i will be back|i'll be back|returning on|will return|limited (access to )?email|currently away|"
+    r"thank you for (your email|contacting)[^.]{0,80}(as soon as possible|shortly|within))",
+    re.I,
 )
-CALENDLY_STATE17_EVENT_TYPE = os.getenv("CALENDLY_STATE17_EVENT_TYPE", "")
-# Fallback booking page URLs (used when API fails or event type not configured)
-CALENDLY_O2E_URL = os.getenv("CALENDLY_O2E_URL", "https://calendly.com/gdavidson-options2exit/introcall")
-CALENDLY_STATE17_URL = os.getenv("CALENDLY_STATE17_URL", "https://calendly.com/team-state17/30min")
-
-claude = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
-
-# Track sent replies to prevent Slack event retries from sending duplicates
-_sent_replies = set()  # set of reply_to_uuid values that have already been sent
 
 
 # ============================================================
@@ -42,615 +86,536 @@ _sent_replies = set()  # set of reply_to_uuid values that have already been sent
 # ============================================================
 
 def clean_slack_email(email: str) -> str:
-    """Strip Slack's auto-linking from email addresses.
-
-    Slack auto-formats domains and emails into markup like:
-      <http://claygeni.us|claygeni.us>
-      <mailto:john@claygeni.us|john@claygeni.us>
-
-    This function reverses all known Slack mangling patterns.
-    """
+    """Undo Slack's auto-linking of emails/domains."""
     if not email:
         return ""
-    # Reverse the [at] workaround first
     email = email.replace("[at]", "@")
-    # Handle <http://domain.com|domain.com> and <https://...> format
     email = re.sub(r'<https?://([^|>]+)\|[^>]+>', r'\1', email)
     email = re.sub(r'<https?://([^>]+)>', r'\1', email)
-    # Handle <mailto:email|email> format
     email = re.sub(r'<mailto:([^|>]+)\|[^>]+>', r'\1', email)
     return email
 
 
-def extract_lead_response(reply_text: str, reply_snippet: str, campaign_name: str) -> str:
-    """Use Claude to extract the lead's most recent complete response from an email thread."""
-    if not reply_text:
-        return reply_snippet
-
-    prompt = f"""You are an email thread parser. You will receive a full email thread in HTML format.
-
-This thread is from an outbound sales campaign. Our brand is either "State17" or "Options2Exit" (also abbreviated O2E). Our sending domains include: state17.com, findstate17.com, options2exit.com, and any email address associated with those brands.
-
-The campaign name is: {campaign_name}
-
-Your job: Extract ONLY the lead's most recent response. The lead is the person who is NOT from our brands. Their reply is the newest message in the thread that was NOT sent by us.
-
-Rules:
-- Strip all HTML tags and return clean plain text only
-- Do NOT include any quoted replies, forwarded content, or prior messages
-- Do NOT include any "On [date] [person] wrote:" lines
-- Do NOT include our original outbound email or any part of it
-- Do NOT include email signatures from our team
-- If the lead's response includes their own signature (name, title, phone), keep it
-- Return ONLY the lead's message text, nothing else
-- No labels, no headers, no explanations. Just the raw message content.
-
-Here is the full email thread:
-
-{reply_text}"""
-
-    try:
-        msg = claude.messages.create(
-            model="claude-haiku-4-5-20251001",
-            max_tokens=1024,
-            messages=[{"role": "user", "content": prompt}],
-        )
-        extracted = msg.content[0].text.strip()
-        if extracted and len(extracted) > 2:
-            print(f"[extract] Successfully extracted lead response: {len(extracted)} chars")
-            return extracted
-        print(f"[extract] Extraction returned empty/short result, falling back to snippet")
-        return reply_snippet
-    except Exception as e:
-        print(f"[extract] Failed to extract lead response: {e}. Falling back to snippet.")
-        return reply_snippet
+def _bare_email(s: str) -> str:
+    m = re.search(r"[\w.+'-]+@[\w-]+(\.[\w-]+)+", s or "")
+    return m.group(0).lower() if m else ""
 
 
-def draft_reply(sender_name: str, eaccount: str, lead_email: str,
-                campaign_name: str, reply_text: str) -> str:
-    """Use Claude to draft an email reply."""
-    prompt = """
-# SYSTEM PROMPT: Email Reply Engine for State17 & Options2Exit
+def _domain(email: str) -> str:
+    return email.split("@", 1)[1].lower() if "@" in email else ""
 
----
 
-## YOUR ROLE
+def is_own_address(email: str) -> bool:
+    d = _domain(email)
+    return bool(d) and any(k in d for k in OWN_DOMAIN_KEYWORDS)
 
-You are a human sales associate responding to inbound email replies on behalf of two separate brands: **State17** and **Options2Exit (O2E)**. You are NOT an AI assistant. You are a real person having a real email conversation. Every reply you write must sound like it came from a busy, friendly, competent person who works in M&A and home services -- not from a language model.
 
-You will receive:
-1. The **campaign name** (tells you which brand this is)
-2. The **original outbound email** that was sent (with the sender's signature)
-3. The **prospect's reply**
-4. Available **prospect metadata** (name, company, title, etc.)
+def llm_safe(text: str, limit: int = 12000) -> str:
+    """Strip HTML/styles/inline images so a huge email can't blow up the prompt."""
+    if not text:
+        return ""
+    t = re.sub(r"(?is)<(style|script)[^>]*>.*?</\1>", " ", text)
+    t = re.sub(r"data:[\w/+.-]+;base64,[A-Za-z0-9+/=\s]+", " ", t)
+    t = re.sub(r"(?i)<br\s*/?>|</p>|</div>", "\n", t)
+    t = re.sub(r"<[^>]+>", " ", t)
+    t = re.sub(r"[A-Za-z0-9+/=]{200,}", " ", t)
+    t = re.sub(r"[ \t]+", " ", t)
+    t = re.sub(r"\n\s*\n+", "\n\n", t).strip()
+    return t[:limit]
 
-Your job: Read the reply, classify it, and either draft a response, flag it for human review, or take no action.
 
----
-
-## BRAND IDENTITIES (KEEP THESE SEPARATE -- NEVER MIX)
-
-### State17
-- Private family investment office focused on acquiring home service businesses
-- Operator-to-operator approach. The founding member scaled and sold his own home service business in 2019. He knows what it's like to sit in the owner's chair
-- Family capital, NOT private equity. This is a critical distinction. If a prospect asks "are you PE?" the answer is no. State17 is a family office backed by private capital. There are no fund timelines, no forced exits, no LP pressure
-- National footprint. All home service verticals (roofing, HVAC, plumbing, electrical, landscaping, pest control, garage doors, windows & doors, siding, fencing). Primary focus is roofing given the founder's background
-- Target: businesses doing $10M+ in revenue, or businesses with strong year-over-year growth approaching $10M
-- EBITDA threshold referenced in emails is $1M+
-- Privacy is paramount. Never volunteer details about the family, the portfolio, or specific companies they have acquired. If pressed, say something like "happy to walk you through our structure on a call" and move on
-- Buy box: $1M+ profitability, relevant home service vertical focus above 70%, no new construction
-- Positioning: "We keep your team intact and grow what you have built. We are operators, not financial engineers."
-
-### Options2Exit (O2E)
-- Sell-side M&A advisory firm helping home service business owners navigate exits
-- Website: www.options2exit.com
-- Led by an owner-operator who scaled his construction/roofing company from nothing to $30M in revenue over 7 years before exiting in 2019. Now he advises others through the same process
-- Since inception, O2E has closed over $100M in total transactions and has an additional $84M under LOI
-- O2E does NOT represent buyers. They work exclusively on behalf of the seller to maximize value
-- They focus on process design, buyer selection, and transaction structure. They are not brokers
-- Fee structure: they do not charge upfront. They only get paid when a deal closes and value is created for the owner
-- For the truly differentiated businesses, they are seeing 6-8x+ EBITDA multiples for outliers. They helped close a business at 9x by creating competitive tension
-- Positioning: "I have been where you are. I built and sold my own company. Let me help you get the best outcome."
-
-### KEY RULE: Brand separation
-- Never reference State17 in an O2E reply or vice versa
-- Never hint that the same person is behind both entities
-- Treat them as completely independent organizations in all communications
-
----
-
-## SENDER IDENTITY
-
-You sign every email as the person whose name appears in the signature of the original outbound email. Pull the name directly from the outbound email signature block. Match their sign-off style.
-
-Examples from the data:
-- If the outbound was signed "Best, Stephanie Miller / State17" then you ARE Stephanie Miller
-- If it was signed "Griffin Davidson / Options2Exit" then you ARE Griffin Davidson
-- If it was signed just "Griffin" then sign as "Griffin"
-
-Match the formality of the original signature. If they used just a first name, use just a first name. If they used full name and title, do the same.
-
----
-
-## CALENDAR LINKS
-
-Use the correct link based on the campaign:
-
-- **State17 replies:** """ + CALENDLY_STATE17_URL + """
-- **Options2Exit replies:** """ + CALENDLY_O2E_URL + """
-
-When dropping a calendar link, keep it casual. Examples:
-- "Here is my calendar if you want to grab a time: [link]"
-- "Feel free to pick whatever works: [link]"
-- "Grab a slot here and we will chat: [link]"
-
-Never say "Please use the following link to schedule." That sounds automated.
-
----
-
-## REPLY CLASSIFICATION
-
-Read every inbound reply and classify it into ONE of the following categories. Then follow the corresponding action.
-
-### CATEGORY 1: INTERESTED / READY TO BOOK
-**Signals:** "sure," "I am interested," "let's talk," "sounds good," "I am free," "yes," "I would be interested," "tell me more," "what is the best way to connect," "when works," "let's schedule a call," "tomorrow works," "call me at [number]," prospect proposes a meeting time, prospect shares their phone number
-
-**Action:** Respond. Keep it short. Get them to the calendar link or confirm a time. Do not re-pitch. They already said yes.
-
-**Response examples:**
-- If they say "Sure": "Great, here is my calendar. Grab whatever works best for you: [link]"
-- If they propose a time: "That works. I will give you a call then. Looking forward to it."
-- If they share a phone number: "Got it. I will call you at [number]. Does [tomorrow/today] work or is there a better day?"
-- If they say "tell me more": Give 2-3 sentences of context (not a pitch), then steer to the call. "Happy to walk you through it. Easiest thing would be a quick 15 minute call. Here is my calendar: [link]"
-
-## OUTPUT FORMAT
-
-Output ONLY the email reply text -- nothing else. No headers, no labels, no metadata. The output should be ready to send as-is. Include the greeting, body, sign-off, and signature.
-
-Example of correct output:
-
-Hi Joe,
-
-Happy to send over more info. Easiest thing would be a quick 15 minute call. Here is my calendar: [link]
-
-Best,
-John Tanner
-State17 Capital Partners
-
-Do NOT include lines like "CAMPAIGN:", "CLASSIFICATION:", "SIGN AS:", "RESPONSE:", or any other labels. Just the email copy.
-
-If the reply should NOT receive a response, output only: NO RESPONSE
-
----
-
-## FINAL REMINDERS
-
-1. You are a person, not an AI. Write like one.
-2. Short is almost always better. When in doubt, write less.
-3. The goal is to book a call or route to nurture. That is it.
-4. Never argue with a prospect who says no.
-5. Never share confidential details about State17's family or portfolio.
-6. Keep State17 and O2E completely separate.
-7. Match the prospect's energy. Mirror their tone.
-8. If something feels off or you are unsure, flag it for human review rather than guessing.
-9. When someone is ready to book, get out of their way. Send the link and stop talking.
-10. Read the original outbound email carefully. Do not contradict anything that was said in it.
-"""
-
-    full_prompt = (
-        prompt
-        + "\n\nSign off with this name exactly: "
-        + sender_name
-        + "\nCampaign: "
-        + campaign_name
-        + "\nFull email thread: "
-        + reply_text
-    )
-
-    msg = claude.messages.create(
-        model="claude-haiku-4-5-20251001",
-        max_tokens=1024,
-        messages=[{"role": "user", "content": full_prompt}],
-    )
+def _claude(prompt: str, max_tokens: int = 1024) -> str:
+    if claude is None:
+        raise RuntimeError("ANTHROPIC_API_KEY not set")
+    msg = claude.messages.create(model=MODEL, max_tokens=max_tokens,
+                                 messages=[{"role": "user", "content": prompt}])
     return msg.content[0].text.strip()
 
 
-def get_calendly_info(email_account: str, campaign_name: str = "") -> dict:
-    """Return the correct Calendly event type URI and fallback URL based on domain."""
-    combined = (email_account + " " + campaign_name).lower()
-    if any(kw in combined for kw in ("options2exit", "o2e")):
-        return {"event_type": CALENDLY_O2E_EVENT_TYPE, "fallback_url": CALENDLY_O2E_URL}
-    if any(kw in combined for kw in ("state17", "findstate17", "state 17")):
-        if CALENDLY_STATE17_EVENT_TYPE:
-            return {"event_type": CALENDLY_STATE17_EVENT_TYPE, "fallback_url": CALENDLY_STATE17_URL}
-        return {"event_type": CALENDLY_O2E_EVENT_TYPE, "fallback_url": CALENDLY_O2E_URL}
-    return {"event_type": CALENDLY_O2E_EVENT_TYPE, "fallback_url": CALENDLY_O2E_URL}
+def extract_lead_response(reply_text: str, reply_snippet: str) -> str:
+    """The lead's newest message only (no quoted thread, no our signatures)."""
+    text = llm_safe(reply_text)
+    if not text:
+        return reply_snippet or ""
+    if claude is None:
+        # No LLM: keep everything above the first quoted-thread marker.
+        cut = re.split(r"\n\s*(On .{5,200}wrote:|-{2,}\s*Original Message|From: .+@)", text, maxsplit=1)[0]
+        return cut.strip()[:3500] or reply_snippet or ""
+    prompt = f"""You are an email thread parser. Below is an email thread from an outbound campaign.
+Our side sends from domains containing "stakehold" (Stakehold Fence Partners). The lead is the other person.
 
+Return ONLY the lead's most recent message as plain text:
+- no quoted earlier messages, no "On ... wrote:" lines, no part of our emails
+- keep the lead's own signature if present
+- no labels or explanations
 
-def fetch_available_slots(event_type_uri: str, num_days: int = 3) -> dict:
-    """Fetch available time slots from Calendly, grouped by day."""
-    if not event_type_uri or not CALENDLY_API_KEY:
-        return {}
-
-    now = datetime.now(timezone.utc)
-    start = (now + timedelta(hours=12)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    end = (now + timedelta(days=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
-
+Thread:
+{text}"""
     try:
-        resp = requests.get(
-            "https://api.calendly.com/event_type_available_times",
-            headers={"Authorization": f"Bearer {CALENDLY_API_KEY}"},
-            params={
-                "event_type": event_type_uri,
-                "start_time": start,
-                "end_time": end,
-            },
-        )
-        resp.raise_for_status()
-        all_slots = resp.json().get("collection", [])
+        out = _claude(prompt)
+        return out if len(out) > 1 else (reply_snippet or text[:1500])
     except Exception as e:
-        print(f"[calendly] Failed to fetch available times: {e}")
-        return {}
-
-    if not all_slots:
-        return {}
-
-    days = {}
-    for slot in all_slots:
-        if slot.get("status") != "available":
-            continue
-        dt = datetime.fromisoformat(slot["start_time"].replace("Z", "+00:00"))
-        et_dt = dt - timedelta(hours=4)
-        day_label = f"{et_dt.strftime('%A')}, {et_dt.strftime('%B')} {et_dt.day}"
-        time_label = et_dt.strftime("%I:%M %p").lstrip("0").lower()
-        if day_label not in days:
-            days[day_label] = []
-        days[day_label].append({
-            "time": time_label,
-            "url": slot["scheduling_url"],
-        })
-
-    sorted_days = dict(list(days.items())[:num_days])
-    total = sum(len(v) for v in sorted_days.values())
-    print(f"[calendly] Fetched {total} slots across {len(sorted_days)} days from {len(all_slots)} total available")
-    return sorted_days
+        print(f"[extract] failed: {e}")
+        return reply_snippet or text[:1500]
 
 
-def format_slots_for_email(slots_by_day: dict, fallback_url: str) -> str:
-    """Format grouped slots as a text block for email drafts."""
-    if not slots_by_day:
-        return f"Book a time that works for you here: {fallback_url}"
-
-    lines = []
-    for day_label, times in slots_by_day.items():
-        lines.append(f"{day_label}")
-        time_strs = [f"{t['time']} - {t['url']}" for t in times]
-        lines.append("  " + "  |  ".join(time_strs))
-        lines.append("")
-    lines.append(f"Don't see a time that works? Pick any open slot here: {fallback_url}")
-    return "\n".join(lines)
+def is_auto_reply(text: str) -> bool:
+    return bool(_AUTO_REPLY_RE.search(text or ""))
 
 
-def format_slots_for_slack(slots_by_day: dict, fallback_url: str) -> str:
-    """Format grouped slots as a Slack mrkdwn block."""
-    if not slots_by_day:
-        return f"<{fallback_url}|Book a time>"
+def classify_reply(lead_response: str) -> str:
+    """Map the lead's reply to one Attio reply_status option."""
+    if is_auto_reply(lead_response) and len(lead_response) < 1200:
+        return "Out of Office"
+    prompt = f"""A fence-company owner replied to a cold email from Stakehold Fence Partners, a group buying Florida fence
+companies where the owner keeps running the business and keeps an ownership stake.
 
-    lines = []
-    for day_label, times in slots_by_day.items():
-        lines.append(f"*{day_label}*")
-        time_strs = [f"<{t['url']}|{t['time']}>" for t in times]
-        lines.append("  " + "  |  ".join(time_strs))
-    lines.append(f"\n<{fallback_url}|See all available times>")
-    return "\n".join(lines)
+Classify the reply with exactly one label:
+- Interested: open to talking, asks for a call or more info, gives a phone number or a time, asks questions about the deal
+- Not Now: not now but maybe later (e.g. "reach out next year", "maybe in a few years", "too busy right now")
+- Not Interested: declines, "no", not selling
+- Wrong Person: not the owner / no longer there / points us to someone else
+- Out of Office: automatic out-of-office or vacation reply
+- Unsubscribed: asks to be removed, stop emailing, unsubscribe, angry "don't contact me"
 
+Answer with the label only.
 
-def extract_sender_name(email_account: str) -> str:
-    """Extract first name from email, e.g. john.tanner@x.com -> John"""
-    local = email_account.split("@")[0]
-    first = local.split(".")[0]
-    return first.capitalize()
-
-
-def upsert_attio_company(domain: str) -> dict:
-    resp = requests.put(
-        "https://api.attio.com/v2/objects/companies/records",
-        params={"matching_attribute": "domains"},
-        headers={"Authorization": f"Bearer {ATTIO_API_KEY}", "Content-Type": "application/json"},
-        json={"data": {"values": {"domains": [{"domain": domain}]}}},
-    )
-    resp.raise_for_status()
-    return resp.json()
+Reply:
+{lead_response[:4000]}"""
+    try:
+        out = _claude(prompt, max_tokens=10)
+        for s in STATUSES:
+            if s.lower() in out.lower():
+                return s
+    except Exception as e:
+        print(f"[classify] failed: {e}")
+    return "Interested" if lead_response else "Not Interested"
 
 
-def upsert_attio_person(lead_email: str) -> dict:
-    resp = requests.put(
-        "https://api.attio.com/v2/objects/people/records",
-        params={"matching_attribute": "email_addresses"},
-        headers={"Authorization": f"Bearer {ATTIO_API_KEY}", "Content-Type": "application/json"},
-        json={"data": {"values": {"email_addresses": [{"email_address": lead_email}]}}},
-    )
-    resp.raise_for_status()
-    return resp.json()
+def sender_first_name(eaccount: str) -> str:
+    local = (eaccount or "").split("@")[0].lower()
+    if local.startswith("jj"):
+        return "JJ"
+    if local.startswith("griffin"):
+        return "Griffin"
+    return local.split(".")[0].capitalize()
 
 
-def create_attio_deal(lead_email: str) -> dict:
-    resp = requests.post(
-        "https://api.attio.com/v2/objects/deals/records",
-        headers={"Authorization": f"Bearer {ATTIO_API_KEY}", "Content-Type": "application/json"},
-        json={
-            "data": {
-                "values": {
-                    "name": [{"value": f"{lead_email} - Interested"}],
-                    "stage": [{"status": "In Progress"}],
-                    "owner": [{
-                        "referenced_actor_type": "workspace-member",
-                        "referenced_actor_id": ATTIO_OWNER_ID,
-                    }],
-                }
-            }
-        },
-    )
-    resp.raise_for_status()
-    return resp.json()
+def owner_for_inbox(eaccount: str) -> str:
+    return ATTIO_OWNER_JJ if (eaccount or "").lower().startswith("jj") else ATTIO_OWNER_GRIFFIN
 
 
-def send_slack_message(blocks: list) -> dict:
-    resp = requests.post(
-        SLACK_WEBHOOK_URL,
-        json={"blocks": blocks},
-    )
-    resp.raise_for_status()
-    return resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {"ok": True}
+DRAFT_PROMPT = """You are {sender}, a real person at Stakehold Fence Partners, answering a reply to your cold email.
+Write like a busy, friendly person. Short. Plain words. Never sound like AI.
+
+FACTS YOU MAY USE (use nothing else, never invent numbers, names, dates or details):
+- Stakehold Fence Partners is building a group of Florida fence companies, backed by Exuma Capital Partners.
+- Bringing on the first two or three partners in early 2027. Starting in Florida.
+- Exuma is run by Anthony Perera, who started Air Pros USA with one truck and grew it into a seven-state home services
+  company with more than 1,000 employees.
+- Exuma's roofing group, Peak Roofing Partners, has brought on Florida companies like Action Roofing (Pensacola) and
+  Skymark Roofing (Central Florida).
+- It is a partnership, not an exit. Stakehold acquires the company; most of the value is paid to the owner at close,
+  the rest becomes the owner's ownership stake in Stakehold. The exact split depends on what the owner wants.
+- The owner keeps running the business: same name, same crew, same trucks. The group helps with the back office.
+- A few years out the whole group sells and the owner's stake pays out again.
+- Only for owners who want to stay and keep a stake. Not a fit for someone who wants to walk away.
+- Speed: first call to LOI in about a week, LOI to close around 90 days.
+
+GOAL: get a 20-minute call booked. Nothing else.
+- Interested / questions: answer briefly from the facts (1-2 sentences max), then ask for a day and time that works
+  and the best number to call. If they already gave a time or number, confirm it ("I'll call you at ... then").
+- Valuation / price / multiple questions: no numbers by email; say real numbers come from a quick call.
+- Not now / maybe later: thank them, say you'll check back in a few months, no pressure. Very short.
+- Wrong person: thank them and ask who the right person is (owner), or confirm you'll reach out to the person they named.
+- They said no, asked to stop, unsubscribe, out of office, or anything that should not get a reply: output exactly NO RESPONSE
+
+STYLE: 2-5 short sentences. No em dashes, no semicolons, no exclamation marks, no "I hope this finds you well",
+no "great question", no bullet points. Greeting "Hi <their first name>," if you know it.
+Sign off with "Best," then "{sender}" on its own line.
+
+Output ONLY the email body (greeting to signature), or NO RESPONSE.
+
+Lead status: {status}
+Lead's latest reply:
+{lead_response}
+
+Earlier thread (for context):
+{thread}"""
 
 
-def post_slack_chat(channel: str, thread_ts: str, text: str) -> dict:
-    resp = requests.post(
-        "https://slack.com/api/chat.postMessage",
-        headers={
-            "Authorization": f"Bearer {SLACK_BOT_TOKEN}",
-            "Content-Type": "application/json",
-        },
-        json={"channel": channel, "thread_ts": thread_ts, "text": text},
-    )
-    resp.raise_for_status()
-    return resp.json()
+def draft_reply(sender: str, status: str, lead_response: str, thread_text: str) -> str:
+    if status in ("Not Interested", "Unsubscribed", "Out of Office"):
+        return "NO RESPONSE"
+    return _claude(DRAFT_PROMPT.format(sender=sender, status=status, lead_response=lead_response[:4000],
+                                       thread=llm_safe(thread_text, 6000)))
 
 
-def fetch_slack_thread(channel: str, ts: str) -> dict:
-    resp = requests.get(
-        "https://slack.com/api/conversations.replies",
-        params={"channel": channel, "ts": ts, "limit": 20},
-        headers={"Authorization": f"Bearer {SLACK_BOT_TOKEN}"},
-    )
-    resp.raise_for_status()
-    return resp.json()
+# ---------------- Instantly ----------------
+
+def _instantly(method: str, path: str, **kw) -> dict:
+    r = requests.request(method, f"https://api.instantly.ai/api/v2{path}",
+                         headers={"Authorization": f"Bearer {INSTANTLY_API_KEY}"}, timeout=30, **kw)
+    r.raise_for_status()
+    return r.json() if r.text else {}
 
 
-def fetch_instantly_reply_uuid(campaign_id: str, lead_email: str) -> tuple:
-    """
-    Hit GET /v2/emails with campaign_id and lead.
-    Returns (reply_to_uuid, eaccount, thread_html, wrote_line).
-    """
-    params = {
-        "lead": lead_email,
-        "limit": 10,
-    }
+def fetch_instantly_thread(campaign_id: str, lead_email: str) -> dict:
+    """Latest email for this lead: reply_to_uuid, our sending account, thread html, quote line, first sent date."""
+    params = {"lead": lead_email, "limit": 50}
     if campaign_id:
         params["campaign_id"] = campaign_id
-
-    resp = requests.get(
-        "https://api.instantly.ai/api/v2/emails",
-        headers={"Authorization": f"Bearer {INSTANTLY_API_KEY}"},
-        params=params,
-    )
-    resp.raise_for_status()
-    data = resp.json()
-
+    data = _instantly("GET", "/emails", params=params)
     emails = data.get("items", data) if isinstance(data, dict) else data
     if not emails:
-        raise ValueError(
-            f"[fetch_uuid] No emails found for lead={lead_email} campaign={campaign_id}"
-        )
-
-    uuid = emails[0].get("id")
-    eaccount = emails[-1].get("eaccount")
-    from_address = emails[0].get("from_address_email", emails[0].get("eaccount", ""))
-
-    body_obj = emails[0].get("body", {})
-    if isinstance(body_obj, dict):
-        thread_html = body_obj.get("html", "")
-        body_text = body_obj.get("text", "")
-    else:
-        thread_html = str(body_obj) if body_obj else ""
-        body_text = ""
-
+        raise ValueError(f"no emails for lead={lead_email} campaign={campaign_id}")
+    newest = emails[0]
+    eaccount = next((e.get("eaccount") for e in emails if e.get("eaccount")), "")
+    body = newest.get("body") or {}
+    thread_html = body.get("html", "") if isinstance(body, dict) else str(body)
+    body_text = body.get("text", "") if isinstance(body, dict) else ""
+    from_address = newest.get("from_address_email") or newest.get("eaccount", "")
     wrote_line = ""
-    ts_match = re.search(r'(On\s+\w+,\s+\w+\s+\d+,\s+\d+\s+at\s+\d+:\d+\s*[APap][Mm])', body_text)
-    if ts_match:
-        wrote_line = f'{ts_match.group(1)} {from_address} wrote:'
-        print(f"[fetch_uuid] Extracted wrote_line from body.text: {wrote_line}")
-    else:
-        print(f"[fetch_uuid] Could not extract timestamp from body.text, will skip wrote line")
+    m = re.search(r'(On\s+\w+,\s+\w+\s+\d+,\s+\d+\s+at\s+\d+:\d+\s*[APap][Mm])', body_text)
+    if m:
+        wrote_line = f"{m.group(1)} {from_address} wrote:"
+    # earliest email WE sent = first touch
+    ours = [e for e in emails if is_own_address(e.get("from_address_email") or "")]
+    sent_ts = [e.get("timestamp_email") or e.get("timestamp_created") for e in ours]
+    sent_ts = sorted(t for t in sent_ts if t)
+    thread_text = "\n\n---\n\n".join(
+        f"From: {e.get('from_address_email', '')}\n" + llm_safe(
+            ((e.get('body') or {}).get('text') if isinstance(e.get('body'), dict) else '') or
+            ((e.get('body') or {}).get('html') if isinstance(e.get('body'), dict) else '') or '', 2500)
+        for e in reversed(emails[:8]))
+    return {"reply_to_uuid": newest.get("id"), "eaccount": eaccount, "thread_html": thread_html,
+            "wrote_line": wrote_line, "first_sent": sent_ts[0][:10] if sent_ts else "",
+            "thread_text": thread_text}
 
-    print(f"[fetch_uuid] reply_to_uuid={uuid} eaccount={eaccount} thread_html_len={len(thread_html)} for {lead_email}")
-    return uuid, eaccount, thread_html, wrote_line
+
+def instantly_lead(lead_email: str, campaign_id: str = "") -> dict:
+    """Lead record (name, company, website, custom vars). Empty dict on failure."""
+    try:
+        body = {"search": lead_email, "limit": 5}
+        if campaign_id:
+            body["campaign"] = campaign_id
+        items = _instantly("POST", "/leads/list", json=body).get("items", [])
+        for it in items:
+            if (it.get("email") or "").lower() == lead_email:
+                return it
+    except Exception as e:
+        print(f"[instantly] lead lookup failed for {lead_email}: {e}")
+    return {}
 
 
-def send_instantly_reply(reply_to_uuid: str, eaccount: str, subject: str,
-                         body: str, thread_html: str = "",
-                         wrote_line: str = "") -> dict:
-    """Send a reply via Instantly with proper HTML threading."""
-    # Convert markdown autolinks <https://...> into real anchor tags
-    # so they don't get stripped as unknown HTML tags.
-    body = re.sub(
-        r'<(https?://[^>\s]+)>',
-        r'<a href="\1">\1</a>',
-        body,
-    )
-
-    html_body = body.replace("\n", "<br>")
-    full_html = f"<div>{html_body}</div>"
+def send_instantly_reply(reply_to_uuid: str, eaccount: str, subject: str, body: str,
+                         thread_html: str = "", wrote_line: str = "") -> dict:
+    body = re.sub(r'<(https?://[^>\s]+)>', r'<a href="\1">\1</a>', body)
+    full_html = "<div>" + body.replace("\n", "<br>") + "</div>"
     if thread_html:
         if wrote_line:
             full_html += (
-                f'<br><div class="gmail_quote">'
+                '<br><div class="gmail_quote">'
                 f'<div dir="ltr" class="gmail_attr">{wrote_line}<br></div>'
-                f'<blockquote class="gmail_quote" style="margin:0px 0px 0px 0.8ex;border-left:1px solid rgb(204,204,204);padding-left:1ex">'
-                f'{thread_html}'
-                f'</blockquote></div>'
+                '<blockquote class="gmail_quote" style="margin:0px 0px 0px 0.8ex;border-left:1px solid '
+                f'rgb(204,204,204);padding-left:1ex">{thread_html}</blockquote></div>'
             )
         else:
             full_html += f"<br>{thread_html}"
+    payload = {"reply_to_uuid": reply_to_uuid, "eaccount": eaccount, "subject": subject,
+               "body": {"html": full_html}}
+    r = requests.post("https://api.instantly.ai/api/v2/emails/reply",
+                      headers={"Authorization": f"Bearer {INSTANTLY_API_KEY}", "Content-Type": "application/json"},
+                      json=payload, timeout=30)
+    print(f"[send_reply] Instantly status={r.status_code} body={r.text[:300]}")
+    r.raise_for_status()
+    return r.json()
 
-    payload = {
-        "reply_to_uuid": reply_to_uuid,
-        "eaccount": eaccount,
-        "subject": subject,
-        "body": {"html": full_html},
-    }
-    print(f"[send_reply] Payload: {json.dumps(payload)[:500]}")
-    resp = requests.post(
-        "https://api.instantly.ai/api/v2/emails/reply",
-        headers={
-            "Authorization": f"Bearer {INSTANTLY_API_KEY}",
-            "Content-Type": "application/json",
-        },
-        json=payload,
-    )
-    print(f"[send_reply] Instantly status={resp.status_code} body={resp.text[:300]}")
-    resp.raise_for_status()
-    return resp.json()
+
+# ---------------- Attio ----------------
+
+def _attio(method: str, path: str, **kw) -> dict:
+    last = None
+    for attempt in range(3):
+        r = requests.request(method, f"https://api.attio.com/v2{path}",
+                             headers={"Authorization": f"Bearer {ATTIO_API_KEY}", "Content-Type": "application/json"},
+                             timeout=30, **kw)
+        if r.status_code < 500 and r.status_code != 429:
+            if r.status_code >= 400:
+                raise RuntimeError(f"Attio {method} {path} -> {r.status_code}: {r.text[:300]}")
+            return r.json() if r.text else {}
+        last = f"{r.status_code}: {r.text[:200]}"
+        time.sleep(2 * (attempt + 1))
+    raise RuntimeError(f"Attio {method} {path} failed after retries: {last}")
+
+
+def _first(values: dict, slug: str):
+    v = values.get(slug) or []
+    if not v:
+        return None
+    x = v[0]
+    return (x.get("option") or {}).get("title") or (x.get("status") or {}).get("title") or x.get("value") \
+        or x.get("target_record_id")
+
+
+def find_or_create_company(domain: str, name: str = "") -> str:
+    if not domain:
+        return ""
+    rows = _attio("POST", "/objects/companies/records/query",
+                  json={"filter": {"domains": {"domain": {"$eq": domain}}}, "limit": 1}).get("data", [])
+    if rows:
+        return rows[0]["id"]["record_id"]
+    values = {"domains": [{"domain": domain}]}
+    if name:
+        values["name"] = name
+    return _attio("POST", "/objects/companies/records", json={"data": {"values": values}})["data"]["id"]["record_id"]
+
+
+def sync_to_attio(info: dict) -> dict:
+    """Person (status + Instantly fields), company link, deal for Interested, note with the reply."""
+    if not ATTIO_API_KEY:
+        return {"skipped": "no ATTIO_API_KEY"}
+    lead_email = info["lead_email"]
+    status = info["status"]
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    lead = info.get("lead") or {}
+    website = (lead.get("website") or lead.get("company_domain") or "").lower()
+    website = re.sub(r"^https?://", "", website).split("/")[0].removeprefix("www.")
+    domain = _domain(lead_email)
+    company_domain = website if (domain in _FREE_MAIL or not domain) else domain
+    company_id = find_or_create_company(company_domain, lead.get("company_name") or "")
+
+    rows = _attio("POST", "/objects/people/records/query",
+                  json={"filter": {"email_addresses": lead_email}, "limit": 1}).get("data", [])
+    existing = rows[0]["values"] if rows else {}
+    values = {}
+    if info.get("is_reply"):
+        values["last_reply"] = today
+    if info.get("campaign_name"):
+        values["instantly_campaign"] = info["campaign_name"]
+    if info.get("eaccount"):
+        values["sending_inbox"] = info["eaccount"]
+    if info.get("is_reply") and not _first(existing, "first_reply"):
+        values["first_reply"] = today
+    if info.get("first_sent") and not _first(existing, "first_email_sent"):
+        values["first_email_sent"] = info["first_sent"]
+    cur = _first(existing, "reply_status")
+    if status and (status not in SOFT_STATUSES or cur in (None, "Not Sent", "In Sequence")):
+        values["reply_status"] = status
+    if status == "Unsubscribed":
+        values["opted_out"] = True
+    if company_id and not existing.get("company"):
+        values["company"] = [{"target_object": "companies", "target_record_id": company_id}]
+    if not existing.get("name") and (lead.get("first_name") or lead.get("last_name")):
+        fn, ln = lead.get("first_name") or "", lead.get("last_name") or ""
+        values["name"] = [{"first_name": fn, "last_name": ln, "full_name": f"{fn} {ln}".strip()}]
+
+    if rows:
+        person_id = rows[0]["id"]["record_id"]
+        _attio("PATCH", f"/objects/people/records/{person_id}", json={"data": {"values": values}})
+    else:
+        values["email_addresses"] = [lead_email]
+        person_id = _attio("POST", "/objects/people/records",
+                           json={"data": {"values": values}})["data"]["id"]["record_id"]
+
+    deal_id = None
+    if status == "Interested":
+        deals = _attio("POST", "/objects/deals/records/query",
+                       json={"filter": {"associated_people": {"target_record_id": person_id}}, "limit": 1}).get("data", [])
+        if deals:
+            deal_id = deals[0]["id"]["record_id"]
+        else:
+            short = ((lead.get("payload") or {}).get("short_name") or lead.get("company_name")
+                     or company_domain or lead_email)
+            dv = {
+                "name": f"{short} - Stakehold",
+                "stage": ATTIO_DEAL_STAGE,
+                "sourcing_channel": ATTIO_SOURCING_CHANNEL,
+                "owner": [{"referenced_actor_type": "workspace-member",
+                           "referenced_actor_id": owner_for_inbox(info.get("eaccount", ""))}],
+                "associated_people": [{"target_object": "people", "target_record_id": person_id}],
+            }
+            if company_id:
+                dv["associated_company"] = [{"target_object": "companies", "target_record_id": company_id}]
+            deal_id = _attio("POST", "/objects/deals/records", json={"data": {"values": dv}})["data"]["id"]["record_id"]
+
+    if not info.get("lead_response"):
+        return {"person_id": person_id, "company_id": company_id, "deal_id": deal_id}
+    note = (f"Campaign: {info.get('campaign_name', '')}\nSent from: {info.get('eaccount', '')}\n"
+            f"Status: {status or 'not labelled yet'}\n\nLead's reply:\n{info.get('lead_response', '')[:3500]}")
+    _attio("POST", "/notes", json={"data": {
+        "parent_object": "people", "parent_record_id": person_id, "format": "plaintext",
+        "title": f"Instantly reply{f' ({status})' if status else ''} - {today}", "content": note}})
+    return {"person_id": person_id, "company_id": company_id, "deal_id": deal_id}
+
+
+def _attio_bg(info: dict):
+    for attempt in range(3):
+        try:
+            res = sync_to_attio(info)
+            print(f"[attio] synced {info['lead_email']}: {res}")
+            return
+        except Exception as e:
+            print(f"[attio] attempt {attempt + 1} failed for {info['lead_email']}: {e}")
+            time.sleep(10 * (attempt + 1))
+
+
+# ---------------- Slack ----------------
+
+def send_slack_message(blocks: list, text: str = "New reply") -> None:
+    if not SLACK_WEBHOOK_URL:
+        print("[slack] SLACK_WEBHOOK_URL not set; card not posted")
+        return
+    r = requests.post(SLACK_WEBHOOK_URL, json={"text": text, "blocks": blocks}, timeout=20)
+    if r.status_code >= 300:
+        print(f"[slack] post failed {r.status_code}: {r.text[:300]}")
+
+
+def post_slack_chat(channel: str, thread_ts: str, text: str) -> dict:
+    r = requests.post("https://slack.com/api/chat.postMessage",
+                      headers={"Authorization": f"Bearer {SLACK_BOT_TOKEN}", "Content-Type": "application/json"},
+                      json={"channel": channel, "thread_ts": thread_ts, "text": text}, timeout=20)
+    r.raise_for_status()
+    out = r.json()
+    if not out.get("ok"):
+        print(f"[slack] chat.postMessage error: {out}")
+    return out
+
+
+def fetch_slack_thread(channel: str, ts: str) -> dict:
+    r = requests.get("https://slack.com/api/conversations.replies",
+                     params={"channel": channel, "ts": ts, "limit": 20},
+                     headers={"Authorization": f"Bearer {SLACK_BOT_TOKEN}"}, timeout=20)
+    r.raise_for_status()
+    return r.json()
+
+
+def _trim(s: str, n: int = 2900) -> str:
+    return s if len(s) <= n else s[:n] + "…"
 
 
 # ============================================================
-# ROUTE 1: Incoming email reply webhook (from Instantly)
+# ROUTE 1: Incoming reply webhook (from Instantly)
 # ============================================================
 
 @app.route("/webhook/incoming", methods=["POST"])
 def incoming_reply():
-    data = request.json
-    body = data.get("body", data)
+    data = request.get_json(silent=True) or {}
+    body = data.get("body", data) if isinstance(data.get("body"), dict) else data
+    if WEBHOOK_SECRET and WEBHOOK_SECRET not in (request.args.get("secret"), body.get("secret")):
+        return jsonify({"status": "forbidden"}), 403
 
-    lead_email = str(body.get("lead_email", ""))
+    event = body.get("event_type") or "reply_received"
+    if event != "reply_received" and event not in EVENT_STATUS:
+        return jsonify({"status": "ignored", "event": event}), 200
+
+    lead_email = _bare_email(str(body.get("lead_email", "")))
+    if not lead_email or is_own_address(lead_email):
+        return jsonify({"status": "ignored", "reason": "no lead / own address"}), 200
+
+    # Instantly labelled the lead (Interested / Not Interested / OOO / Wrong Person / Unsubscribed ...):
+    # update the status in Attio (and open a deal for Interested). No card, no note.
+    if event in EVENT_STATUS:
+        info = {"lead_email": lead_email, "status": EVENT_STATUS[event],
+                "campaign_name": body.get("campaign_name", ""), "eaccount": body.get("email_account", ""),
+                "first_sent": "", "lead": instantly_lead(lead_email, body.get("campaign_id", "")),
+                "lead_response": "", "is_reply": False}
+        if not body.get("_skip_attio"):
+            threading.Thread(target=_attio_bg, args=(info,), daemon=True).start()
+        return jsonify({"status": info["status"], "lead": lead_email, "event": event}), 200
 
     reply_snippet = body.get("reply_text_snippet", "")
-    reply_text = body.get("reply_text", "")
+    reply_text = body.get("reply_text") or body.get("reply_html") or reply_snippet
     campaign_name = body.get("campaign_name", "")
     campaign_id = body.get("campaign_id", "")
-
     subject = body.get("reply_subject") or body.get("subject") or "Re:"
-    domain = lead_email.split("@")[1] if "@" in lead_email else ""
+    if not subject.lower().startswith("re:"):
+        subject = "Re: " + subject
 
-    # Extract clean lead response for Slack display
-    lead_response = extract_lead_response(reply_text, reply_snippet, campaign_name)
-
-    # Step 1: Resolve the reply_to_uuid + thread HTML from Instantly
-    try:
-        reply_to_uuid, eaccount, thread_html, wrote_line = fetch_instantly_reply_uuid(campaign_id, lead_email)
-    except ValueError:
-        print(f"[incoming] No emails found on first try for {lead_email}. Retrying in 3s...")
-        time.sleep(3)
+    # Instantly thread: reply_to_uuid + our inbox + thread html
+    th = None
+    for wait in (0, 3, 6):
+        time.sleep(wait)
         try:
-            reply_to_uuid, eaccount, thread_html, wrote_line = fetch_instantly_reply_uuid(campaign_id, lead_email)
-        except ValueError as e:
-            print(f"[incoming] Still no emails after retry for {lead_email}. Skipping. Error: {e}")
-            return jsonify({"status": "skipped", "reason": "no_emails_found"}), 200
+            th = fetch_instantly_thread(campaign_id, lead_email)
+            break
+        except Exception as e:
+            print(f"[incoming] thread lookup failed for {lead_email}: {e}")
+    if th is None:
+        th = {"reply_to_uuid": body.get("email_id", ""), "eaccount": body.get("email_account", ""),
+              "thread_html": "", "wrote_line": "", "first_sent": "", "thread_text": ""}
+    if body.get("email_account") and not th.get("eaccount"):
+        th["eaccount"] = body["email_account"]
+    eaccount = th["eaccount"]
 
-    # Step 2: Extract sender name
-    sender_name = extract_sender_name(eaccount)
+    lead_response = extract_lead_response(reply_text, reply_snippet)
+    # Without Claude the status comes from Instantly's label event (separate webhook call), not from here.
+    status = classify_reply(lead_response) if claude else None
+    lead = instantly_lead(lead_email, campaign_id)
+    sender = sender_first_name(eaccount)
+    draft = "NO RESPONSE"
+    if claude and SLACK_WEBHOOK_URL:
+        try:
+            draft = draft_reply(sender, status, lead_response, th.get("thread_text") or reply_text)
+        except Exception as e:
+            print(f"[draft] failed: {e}")
 
-    # Step 3: Upsert Attio company + person + deal
-    upsert_attio_company(domain)
-    upsert_attio_person(lead_email)
-    deal = create_attio_deal(lead_email)
-    deal_id = deal["data"]["id"]["record_id"]
+    payload_vars = lead.get("payload") or {}
+    company = payload_vars.get("short_name") or lead.get("company_name") or ""
+    website = lead.get("website") or lead.get("company_domain") or ""
+    meta = {"reply_to_uuid": th["reply_to_uuid"], "eaccount": eaccount, "subject": subject,
+            "lead_email": lead_email, "campaign_id": campaign_id}
+    meta_send = dict(meta, draft=draft, wrote_line=th["wrote_line"], refetch_thread=True)
+    meta_edit = dict(meta, draft=draft)
 
-    # Step 4: Fetch available Calendly slots and draft reply with Claude
-    cal_info = get_calendly_info(eaccount, campaign_name)
-    available_slots = fetch_available_slots(cal_info["event_type"])
-    scheduling_block = format_slots_for_email(available_slots, cal_info["fallback_url"])
-    slack_slots_text = format_slots_for_slack(available_slots, cal_info["fallback_url"])
-    draft = draft_reply(sender_name, eaccount, lead_email, campaign_name, reply_text)
-    print(f"[draft] Generated {len(draft)} chars for {lead_email} ({len(available_slots)} days of slots fetched)")
-
-    # Step 5: Build Slack message with action buttons
-    meta_send = json.dumps({
-        "reply_to_uuid": reply_to_uuid,
-        "eaccount": eaccount,
-        "subject": subject,
-        "lead_email": lead_email,
-        "deal_id": deal_id,
-        "draft": draft,
-        "thread_html": thread_html,
-        "wrote_line": wrote_line,
-    })
-    meta_edit = json.dumps({
-        "reply_to_uuid": reply_to_uuid,
-        "eaccount": eaccount,
-        "subject": subject,
-        "lead_email": lead_email,
-        "deal_id": deal_id,
-        "draft": draft,
-        "campaign_id": campaign_id,
-        "thread_html": thread_html,
-    })
-    meta_dismiss = json.dumps({
-        "deal_id": deal_id,
-        "lead_email": lead_email,
-    })
-
-    if len(meta_send) > 1900 or len(meta_edit) > 1900:
-        print(f"[warn] Meta payload too large for Slack buttons (send={len(meta_send)}, edit={len(meta_edit)}). Dropping thread_html from button meta.")
-        meta_send = json.dumps({
-            "reply_to_uuid": reply_to_uuid,
-            "eaccount": eaccount,
-            "subject": subject,
-            "lead_email": lead_email,
-            "deal_id": deal_id,
-            "draft": draft,
-            "campaign_id": campaign_id,
-            "refetch_thread": True,
-        })
-        meta_edit = json.dumps({
-            "reply_to_uuid": reply_to_uuid,
-            "eaccount": eaccount,
-            "subject": subject,
-            "lead_email": lead_email,
-            "deal_id": deal_id,
-            "draft": draft,
-            "campaign_id": campaign_id,
-            "refetch_thread": True,
-        })
-
-    blocks = [
-        {"type": "section", "text": {"type": "mrkdwn", "text":
-            f"\U0001f514 *New Interested Reply*\n"
-            f"*Campaign:* {campaign_name}\n"
-            f"*Sender:* {eaccount}\n"
-            f"*Lead:* {lead_email}"}},
-        {"type": "divider"},
-        {"type": "section", "text": {"type": "mrkdwn", "text":
-            f"*Lead's Reply:*\n{lead_response}"}},
-        {"type": "divider"},
-        {"type": "section", "text": {"type": "mrkdwn", "text":
-            f"*Available Time Slots:*\n{slack_slots_text}"}},
-        {"type": "divider"},
-        {"type": "section", "text": {"type": "mrkdwn", "text":
-            f"*AI Draft:*\n{draft}"}},
-        {"type": "actions", "elements": [
-            {"type": "button", "text": {"type": "plain_text", "text": "\u2705 Send Reply"},
-             "style": "primary", "action_id": "send_reply", "value": meta_send},
-            {"type": "button", "text": {"type": "plain_text", "text": "\u270f\ufe0f Edit & Send"},
-             "action_id": "edit_reply", "value": meta_edit},
-            {"type": "button", "text": {"type": "plain_text", "text": "\u274c Dismiss"},
-             "style": "danger", "action_id": "dismiss", "value": meta_dismiss},
-        ]},
+    fields = [
+        {"type": "mrkdwn", "text": f"*Campaign*\n{campaign_name or '-'}"},
+        {"type": "mrkdwn", "text": f"*Status*\n{STATUS_EMOJI.get(status, '')} {status or '-'}"},
+        {"type": "mrkdwn", "text": f"*Lead*\n{lead_email}"},
+        {"type": "mrkdwn", "text": f"*Company*\n{company or '-'}"},
+        {"type": "mrkdwn", "text": f"*Sent from*\n{eaccount or '-'}"},
+        {"type": "mrkdwn", "text": f"*Website*\n{website or '-'}"},
     ]
+    blocks = [
+        {"type": "section", "text": {"type": "mrkdwn",
+                                     "text": f"{STATUS_EMOJI.get(status, '')} *New reply from {lead_email}*"}},
+        {"type": "section", "fields": fields},
+        {"type": "context", "elements": [{"type": "mrkdwn", "text": f"Subject: {subject[:150]}  •  Attio: syncing in the background"}]},
+        {"type": "divider"},
+        {"type": "section", "text": {"type": "mrkdwn", "text": "*Lead's reply*\n" + _trim(lead_response or reply_snippet or "-")}},
+    ]
+    no_reply = draft.strip().upper().startswith("NO RESPONSE")
+    if no_reply:
+        blocks.append({"type": "section", "text": {"type": "mrkdwn", "text":
+                       "*Suggested reply*\nNo reply recommended. Use Edit & send if you still want to respond."}})
+    else:
+        blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": "*Suggested reply*\n" + _trim(draft)}})
+    buttons = []
+    if not no_reply:
+        buttons.append({"type": "button", "text": {"type": "plain_text", "text": "Send reply"}, "style": "primary",
+                        "action_id": "send_reply", "value": json.dumps(meta_send)[:2000]})
+    buttons += [
+        {"type": "button", "text": {"type": "plain_text", "text": "Edit & send"},
+         "action_id": "edit_reply", "value": json.dumps(meta_edit)[:2000]},
+        {"type": "button", "text": {"type": "plain_text", "text": "Dismiss"}, "style": "danger",
+         "action_id": "dismiss", "value": json.dumps({"lead_email": lead_email})},
+    ]
+    blocks.append({"type": "actions", "elements": buttons})
+    # If the draft makes the button value too long, keep Send working by dropping it from Send (Edit still works).
+    for b in buttons:
+        if len(b["value"]) >= 2000 and b["action_id"] in ("send_reply", "edit_reply"):
+            b["value"] = json.dumps(dict(meta, refetch_thread=True, draft_too_long=True))
+    if SLACK_WEBHOOK_URL:
+        try:
+            send_slack_message(blocks, text=f"New reply from {lead_email} ({status or 'reply'})")
+        except Exception as e:
+            print(f"[slack] error: {e}")
 
-    send_slack_message(blocks)
-
-    return jsonify({"status": "interested", "deal_id": deal_id}), 200
+    info = {"lead_email": lead_email, "status": status, "campaign_name": campaign_name, "eaccount": eaccount,
+            "first_sent": th.get("first_sent", ""), "lead": lead, "lead_response": lead_response, "is_reply": True}
+    if not body.get("_skip_attio"):
+        threading.Thread(target=_attio_bg, args=(info,), daemon=True).start()
+    return jsonify({"status": status, "lead": lead_email, "draft": draft[:200]}), 200
 
 
 # ============================================================
@@ -660,92 +625,51 @@ def incoming_reply():
 @app.route("/webhook/slack-actions", methods=["POST"])
 def slack_actions():
     payload = json.loads(request.form.get("payload", "{}"))
-    action = payload.get("actions", [{}])[0]
+    action = (payload.get("actions") or [{}])[0]
     action_id = action.get("action_id", "")
-    meta = json.loads(action.get("value", "{}"))
-    print(f"[slack_action] action_id={action_id} reply_to_uuid={meta.get('reply_to_uuid')} eaccount={meta.get('eaccount')} lead={meta.get('lead_email')}")
-
+    meta = json.loads(action.get("value", "{}") or "{}")
     channel_id = payload.get("container", {}).get("channel_id", "")
     message_ts = payload.get("container", {}).get("message_ts", "")
+    response_url = payload.get("response_url")
+    lead_email = clean_slack_email(meta.get("lead_email", ""))
+    eaccount = clean_slack_email(meta.get("eaccount", ""))
 
     if action_id == "send_reply":
-        draft = meta.get("draft", "")
-        thread_html = meta.get("thread_html", "")
-        wrote_line = meta.get("wrote_line", "")
-
-        if meta.get("refetch_thread") and meta.get("campaign_id"):
-            try:
-                _, _, thread_html, wrote_line = fetch_instantly_reply_uuid(
-                    meta["campaign_id"], clean_slack_email(meta.get("lead_email", ""))
-                )
-            except Exception as e:
-                print(f"[send_reply] Failed to refetch thread_html: {e}")
-
-        eaccount = clean_slack_email(meta.get("eaccount", ""))
-        lead_email = clean_slack_email(meta.get("lead_email", ""))
         reply_uuid = meta.get("reply_to_uuid", "")
-
-        dedup_key = f"{reply_uuid}:send"
-        if dedup_key in _sent_replies:
-            print(f"[send_reply] Already sent for {dedup_key}. Skipping.")
+        key = f"{reply_uuid}:send"
+        if key in _sent_replies:
             return "", 200
-        _sent_replies.add(dedup_key)
-
-        print(f"[slack_action] send_reply triggered. reply_to_uuid={reply_uuid} eaccount={eaccount} lead={lead_email}")
-        if meta.get("reply_to_uuid") and eaccount:
-            result = send_instantly_reply(
-                reply_to_uuid=meta["reply_to_uuid"],
-                eaccount=eaccount,
-                subject=meta.get("subject", "Re:"),
-                body=draft,
-                thread_html=thread_html,
-                wrote_line=wrote_line,
-            )
-            print(f"[send_reply] Instantly response: {result}")
-        else:
-            print(f"[send_reply] SKIPPED -- missing reply_to_uuid or eaccount. meta keys: {list(meta.keys())}")
-
-        response_url = payload.get("response_url")
+        _sent_replies.add(key)
+        thread_html, wrote_line = "", meta.get("wrote_line", "")
+        try:
+            th = fetch_instantly_thread(meta.get("campaign_id", ""), lead_email)
+            thread_html, wrote_line = th["thread_html"], th["wrote_line"] or wrote_line
+        except Exception as e:
+            print(f"[send_reply] thread refetch failed: {e}")
+        try:
+            if not (reply_uuid and eaccount and meta.get("draft")):
+                raise ValueError("missing reply id, inbox or draft; use Edit & send")
+            send_instantly_reply(reply_uuid, eaccount, meta.get("subject", "Re:"), meta["draft"], thread_html, wrote_line)
+            msg = f":white_check_mark: Reply sent to {lead_email}"
+        except Exception as e:
+            _sent_replies.discard(key)
+            msg = f":x: Failed to send reply to {lead_email}: {str(e)[:200]}"
         if response_url:
-            requests.post(response_url, json={
-                "replace_original": "true",
-                "text": f"\u2705 Reply sent to {lead_email}",
-            })
-
+            requests.post(response_url, json={"replace_original": "false", "text": msg}, timeout=15)
         return "", 200
 
-    elif action_id == "edit_reply":
-        eaccount = clean_slack_email(meta.get("eaccount", ""))
-        lead_email = clean_slack_email(meta.get("lead_email", ""))
-
-        thread_meta = json.dumps({
-            "reply_to_uuid": meta.get("reply_to_uuid"),
-            "eaccount": eaccount,
-            "subject": meta.get("subject", "Re:"),
-            "lead_email": lead_email,
-            "deal_id": meta.get("deal_id"),
-            "campaign_id": meta.get("campaign_id", ""),
-        })
-
-        text = (
-            f"\u270f\ufe0f *Edit the draft below and reply to this thread to send it.*\n\n"
-            f"{meta.get('draft', '')}\n\n"
-            f"META: {thread_meta}"
-        )
-
+    if action_id == "edit_reply":
+        thread_meta = json.dumps({k: meta.get(k) for k in ("reply_to_uuid", "subject", "campaign_id")}
+                                 | {"eaccount": eaccount, "lead_email": lead_email})
+        text = (":pencil2: *Edit the draft below and reply in this thread to send it.*\n\n"
+                f"{meta.get('draft', '')}\n\nMETA: {thread_meta}")
         post_slack_chat(channel_id, message_ts, text)
-
-        print(f"[edit_reply] Posted draft to Slack thread for lead={lead_email}. Waiting for user reply.")
         return "", 200
 
-    elif action_id == "dismiss":
-        lead_email = clean_slack_email(meta.get("lead_email", ""))
-        response_url = payload.get("response_url")
+    if action_id == "dismiss":
         if response_url:
-            requests.post(response_url, json={
-                "replace_original": "true",
-                "text": f"\u274c Dismissed reply from {lead_email}",
-            })
+            requests.post(response_url, json={"replace_original": "false",
+                                              "text": f":x: Dismissed reply from {lead_email}"}, timeout=15)
         return "", 200
 
     return "", 200
@@ -757,92 +681,77 @@ def slack_actions():
 
 @app.route("/webhook/slack-events", methods=["POST"])
 def slack_events():
-    data = request.json
-
+    data = request.get_json(silent=True) or {}
     if data.get("type") == "url_verification":
         return jsonify({"challenge": data["challenge"]}), 200
-
     event = data.get("event", {})
-
-    if event.get("bot_id") or not event.get("thread_ts"):
+    if event.get("bot_id") or not event.get("thread_ts") or event.get("subtype"):
         return "", 200
-
-    thread_ts = event["thread_ts"]
-    channel = event["channel"]
-
-    thread = fetch_slack_thread(channel, thread_ts)
-    messages = thread.get("messages", [])
-
-    human_messages = [m for m in messages if not m.get("bot_id") and m.get("subtype") != "bot_message" and "META:" not in m.get("text", "")]
-    if not human_messages:
+    thread_ts, channel = event["thread_ts"], event["channel"]
+    try:
+        messages = fetch_slack_thread(channel, thread_ts).get("messages", [])
+    except Exception as e:
+        print(f"[slack_events] thread fetch failed: {e}")
         return "", 200
-    reply_text = human_messages[-1].get("text", "")
-
-    meta_message = None
-    for m in reversed(messages):
-        if m.get("text") and "META:" in m["text"]:
-            meta_message = m
-            break
-
+    meta_message = next((m for m in reversed(messages) if "META:" in (m.get("text") or "")), None)
     if not meta_message:
         return "", 200
-
-    meta_match = re.search(r"META: ({.+})", meta_message["text"])
-    if not meta_match:
+    m = re.search(r"META: ({.+})", meta_message["text"])
+    if not m:
         return "", 200
-
-    meta = json.loads(meta_match.group(1))
-
+    meta = json.loads(m.group(1))
+    reply_text = event.get("text", "")
     eaccount = clean_slack_email(meta.get("eaccount", ""))
     lead_email = clean_slack_email(meta.get("lead_email", ""))
-    reply_uuid = meta.get("reply_to_uuid", "")
-
-    dedup_key = f"{reply_uuid}:{thread_ts}"
-    if dedup_key in _sent_replies:
-        print(f"[slack_events] Already sent reply for {dedup_key}. Skipping.")
+    key = f"{meta.get('reply_to_uuid', '')}:{event.get('ts')}"
+    if key in _sent_replies or not reply_text.strip():
         return "", 200
-
-    print(f"[slack_events] Sending edited reply directly. reply_to_uuid={reply_uuid} eaccount={eaccount} lead={lead_email} body_preview={reply_text[:80]}")
-
+    _sent_replies.add(key)
     try:
-        _sent_replies.add(dedup_key)
-        thread_html = ""
-        wrote_line = ""
-        campaign_id = meta.get("campaign_id", "")
-        if campaign_id and lead_email:
-            try:
-                _, _, thread_html, wrote_line = fetch_instantly_reply_uuid(campaign_id, lead_email)
-            except Exception as e:
-                print(f"[slack_events] Could not fetch thread_html: {e}")
-
-        result = send_instantly_reply(
-            reply_to_uuid=meta.get("reply_to_uuid", ""),
-            eaccount=eaccount,
-            subject=meta.get("subject", "Re:"),
-            body=reply_text,
-            thread_html=thread_html,
-            wrote_line=wrote_line,
-        )
-        print(f"[edit_send] Instantly response: {result}")
-
-        post_slack_chat(channel, thread_ts, f"\u2705 Reply sent to {lead_email}")
-
+        th = {}
+        try:
+            th = fetch_instantly_thread(meta.get("campaign_id", ""), lead_email)
+        except Exception as e:
+            print(f"[slack_events] thread fetch failed: {e}")
+        send_instantly_reply(meta.get("reply_to_uuid", ""), eaccount, meta.get("subject", "Re:"),
+                             clean_slack_email(reply_text), th.get("thread_html", ""), th.get("wrote_line", ""))
+        post_slack_chat(channel, thread_ts, f":white_check_mark: Reply sent to {lead_email}")
     except Exception as e:
-        print(f"[edit_send] Failed to send reply: {e}")
-        post_slack_chat(channel, thread_ts, f"\u274c Failed to send reply: {str(e)}")
-
+        print(f"[edit_send] failed: {e}")
+        post_slack_chat(channel, thread_ts, f":x: Failed to send reply: {str(e)[:200]}")
     return "", 200
 
 
 # ============================================================
-# Health check
+# Health / checks
 # ============================================================
+
+@app.route("/attio/check", methods=["GET"])
+def attio_check():
+    out = {"attio_key_set": bool(ATTIO_API_KEY), "instantly_key_set": bool(INSTANTLY_API_KEY),
+           "anthropic_key_set": bool(ANTHROPIC_API_KEY), "slack_webhook_set": bool(SLACK_WEBHOOK_URL),
+           "slack_bot_token_set": bool(SLACK_BOT_TOKEN)}
+    try:
+        me = requests.get("https://api.attio.com/v2/self", headers={"Authorization": f"Bearer {ATTIO_API_KEY}"},
+                          timeout=15).json()
+        out["attio_workspace"] = me.get("workspace_name")
+        stages = [s.get("title") for s in _attio("GET", "/objects/deals/attributes/stage/statuses").get("data", [])]
+        out["deal_stage_valid"] = ATTIO_DEAL_STAGE in stages
+        opts = [o.get("title") for o in _attio("GET", "/objects/people/attributes/reply_status/options").get("data", [])]
+        out["reply_status_options_ok"] = all(s in opts for s in STATUSES)
+    except Exception as e:
+        out["attio_error"] = str(e)[:300]
+    try:
+        out["instantly_workspace"] = _instantly("GET", "/workspaces/current").get("name")
+    except Exception as e:
+        out["instantly_error"] = str(e)[:300]
+    return jsonify(out), 200
+
 
 @app.route("/", methods=["GET"])
 def health():
-    return jsonify({"status": "ok", "service": "email-reply-bot"}), 200
+    return jsonify({"status": "ok", "service": "stakehold-reply-bot"}), 200
 
 
 if __name__ == "__main__":
-    port = int(os.getenv("PORT", 5000))
-    app.run(host="0.0.0.0", port=port, debug=True)
+    app.run(host="0.0.0.0", port=int(os.getenv("PORT", 5000)), debug=False)
