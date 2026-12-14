@@ -269,16 +269,22 @@ def fetch_instantly_thread(campaign_id: str, lead_email: str) -> dict:
     emails = data.get("items", data) if isinstance(data, dict) else data
     if not emails:
         raise ValueError(f"no emails for lead={lead_email} campaign={campaign_id}")
-    newest = emails[0]
+    # Reply to / quote the LEAD's newest message, never one of our own replies.
+    newest = next((e for e in emails if not is_own_address(e.get("from_address_email") or "")), emails[0])
     eaccount = next((e.get("eaccount") for e in emails if e.get("eaccount")), "")
     body = newest.get("body") or {}
     thread_html = body.get("html", "") if isinstance(body, dict) else str(body)
-    body_text = body.get("text", "") if isinstance(body, dict) else ""
-    from_address = newest.get("from_address_email") or newest.get("eaccount", "")
+    if not thread_html and isinstance(body, dict) and body.get("text"):
+        thread_html = body["text"].replace("\n", "<br>")
+    from_address = newest.get("from_address_email") or ""
     wrote_line = ""
-    m = re.search(r'(On\s+\w+,\s+\w+\s+\d+,\s+\d+\s+at\s+\d+:\d+\s*[APap][Mm])', body_text)
-    if m:
-        wrote_line = f"{m.group(1)} {from_address} wrote:"
+    ts = newest.get("timestamp_email") or newest.get("timestamp_created") or ""
+    try:
+        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        when = f"{dt:%a}, {dt:%b} {dt.day}, {dt.year} at {dt.hour % 12 or 12}:{dt:%M} {'AM' if dt.hour < 12 else 'PM'}"
+        wrote_line = f"On {when} {from_address} wrote:" if from_address else f"On {when}, wrote:"
+    except Exception:
+        wrote_line = f"{from_address} wrote:" if from_address else ""
     # earliest email WE sent = first touch
     ours = [e for e in emails if is_own_address(e.get("from_address_email") or "")]
     sent_ts = [e.get("timestamp_email") or e.get("timestamp_created") for e in ours]
@@ -313,15 +319,13 @@ def send_instantly_reply(reply_to_uuid: str, eaccount: str, subject: str, body: 
     body = re.sub(r'<(https?://[^>\s]+)>', r'<a href="\1">\1</a>', body)
     full_html = "<div>" + body.replace("\n", "<br>") + "</div>"
     if thread_html:
-        if wrote_line:
-            full_html += (
-                '<br><div class="gmail_quote">'
-                f'<div dir="ltr" class="gmail_attr">{wrote_line}<br></div>'
-                '<blockquote class="gmail_quote" style="margin:0px 0px 0px 0.8ex;border-left:1px solid '
-                f'rgb(204,204,204);padding-left:1ex">{thread_html}</blockquote></div>'
-            )
-        else:
-            full_html += f"<br>{thread_html}"
+        # Always a real quote block, so mail clients collapse it instead of showing it as body text.
+        attr = f'<div dir="ltr" class="gmail_attr">{wrote_line}<br></div>' if wrote_line else ""
+        full_html += (
+            '<br><div class="gmail_quote">' + attr +
+            '<blockquote class="gmail_quote" style="margin:0px 0px 0px 0.8ex;border-left:1px solid '
+            f'rgb(204,204,204);padding-left:1ex">{thread_html}</blockquote></div>'
+        )
     payload = {"reply_to_uuid": reply_to_uuid, "eaccount": eaccount, "subject": subject,
                "body": {"html": full_html}}
     r = requests.post("https://api.instantly.ai/api/v2/emails/reply",
