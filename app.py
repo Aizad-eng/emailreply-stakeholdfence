@@ -358,6 +358,17 @@ def _first(values: dict, slug: str):
         or x.get("target_record_id")
 
 
+def _clean_domain(value: str) -> str:
+    """'https://www.Foo.com/x' -> 'foo.com'; emails, free-mail and junk -> ''."""
+    v = (value or "").strip().lower()
+    if "@" in v:
+        v = v.split("@", 1)[1]
+    v = re.sub(r"^https?://", "", v).split("/")[0].split("?")[0].removeprefix("www.")
+    if not re.fullmatch(r"[a-z0-9-]+(\.[a-z0-9-]+)+", v) or v in _FREE_MAIL:
+        return ""
+    return v
+
+
 def find_or_create_company(domain: str, name: str = "") -> str:
     if not domain:
         return ""
@@ -379,10 +390,9 @@ def sync_to_attio(info: dict) -> dict:
     status = info["status"]
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     lead = info.get("lead") or {}
-    website = (lead.get("website") or lead.get("company_domain") or "").lower()
-    website = re.sub(r"^https?://", "", website).split("/")[0].removeprefix("www.")
     domain = _domain(lead_email)
-    company_domain = website if (domain in _FREE_MAIL or not domain) else domain
+    company_domain = domain if (domain and domain not in _FREE_MAIL) else _clean_domain(
+        lead.get("website") or lead.get("company_domain") or "")
     company_id = find_or_create_company(company_domain, lead.get("company_name") or "")
 
     rows = _attio("POST", "/objects/people/records/query",
@@ -663,7 +673,12 @@ def slack_actions():
                                  | {"eaccount": eaccount, "lead_email": lead_email})
         text = (":pencil2: *Edit the draft below and reply in this thread to send it.*\n\n"
                 f"{meta.get('draft', '')}\n\nMETA: {thread_meta}")
-        post_slack_chat(channel_id, message_ts, text)
+        res = post_slack_chat(channel_id, message_ts, text)
+        if not res.get("ok") and response_url:
+            why = res.get("error", "unknown error")
+            hint = " The bot isn't in this channel: type /invite @Stakehold Reply Bot here." if why == "not_in_channel" else ""
+            requests.post(response_url, json={"replace_original": "false", "response_type": "ephemeral",
+                                              "text": f":x: Couldn't open the edit thread ({why}).{hint}"}, timeout=15)
         return "", 200
 
     if action_id == "dismiss":
