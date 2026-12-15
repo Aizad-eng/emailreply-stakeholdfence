@@ -512,6 +512,126 @@ def _trim(s: str, n: int = 2900) -> str:
 # ROUTE 1: Incoming reply webhook (from Instantly)
 # ============================================================
 
+# ============================================================
+# AUTO-REPLY POLLER
+# Instantly sends no reply_received webhook for emails it tags as auto-replies
+# ("Automatic reply: ..."). Every few minutes, look at received emails and post a
+# Slack card for any that no webhook covered. Card only: no draft, no Attio write.
+# ============================================================
+AUTO_POLL_SECONDS = int(os.getenv("AUTO_POLL_SECONDS", "300"))
+_webhook_replies: dict = {}   # lead_email -> time a reply_received webhook arrived
+_poll_seen: set = set()       # Instantly email ids already handled by the poller
+_campaign_names: dict = {}
+_poller_started = False
+
+
+def _ts(iso: str) -> float:
+    try:
+        return datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp()
+    except Exception:
+        return 0.0
+
+
+def _campaign_name(cid: str) -> str:
+    if cid and cid not in _campaign_names:
+        try:
+            _campaign_names[cid] = _instantly("GET", f"/campaigns/{cid}").get("name", "")
+        except Exception:
+            _campaign_names[cid] = ""
+    return _campaign_names.get(cid, "")
+
+
+def post_auto_reply_card(e: dict) -> None:
+    lead_email = _bare_email(e.get("from_address_email") or e.get("lead") or "")
+    body = e.get("body") or {}
+    text = (body.get("text") if isinstance(body, dict) else "") or re.sub(
+        r"<[^>]+>", " ", (body.get("html") if isinstance(body, dict) else str(body)) or "")
+    text = extract_lead_response(text, e.get("content_preview", "")) or e.get("content_preview", "")
+    subject = e.get("subject") or ""
+    base = re.sub(r"^\s*(automatic reply|auto(-|\s)?reply|out of office( reply)?|autoreply)\s*:\s*", "", subject, flags=re.I)
+    re_subject = base if base.lower().startswith("re:") else "Re: " + base
+    lead = {}
+    try:
+        lead = instantly_lead(lead_email, e.get("campaign_id", ""))
+    except Exception:
+        pass
+    company = (lead.get("payload") or {}).get("short_name") or lead.get("company_name") or ""
+    website = lead.get("website") or lead.get("company_domain") or ""
+    meta = {"reply_to_uuid": e.get("id"), "eaccount": e.get("eaccount", ""), "subject": re_subject,
+            "lead_email": lead_email, "campaign_id": e.get("campaign_id", ""), "draft": ""}
+    blocks = [
+        {"type": "section", "text": {"type": "mrkdwn", "text": f":robot_face: *Auto-reply from {lead_email}*"}},
+        {"type": "section", "fields": [
+            {"type": "mrkdwn", "text": f"*Campaign*\n{_campaign_name(e.get('campaign_id', '')) or '-'}"},
+            {"type": "mrkdwn", "text": f"*Lead*\n{lead_email}"},
+            {"type": "mrkdwn", "text": f"*Company*\n{company or '-'}"},
+            {"type": "mrkdwn", "text": f"*Sent from*\n{e.get('eaccount') or '-'}"},
+            {"type": "mrkdwn", "text": f"*Website*\n{website or '-'}"},
+        ]},
+        {"type": "context", "elements": [{"type": "mrkdwn", "text":
+            f"Subject: {subject[:150]}  •  Instantly tagged this as an auto-reply. Not synced to Attio."}]},
+        {"type": "divider"},
+        {"type": "section", "text": {"type": "mrkdwn", "text": "*Auto-reply*\n" + _trim(text or "-")}},
+        {"type": "actions", "elements": [
+            {"type": "button", "text": {"type": "plain_text", "text": "Edit & send"},
+             "action_id": "edit_reply", "value": json.dumps(meta)[:2000]},
+            {"type": "button", "text": {"type": "plain_text", "text": "Dismiss"}, "style": "danger",
+             "action_id": "dismiss", "value": json.dumps({"lead_email": lead_email})},
+        ]},
+    ]
+    send_slack_message(blocks, text=f"Auto-reply from {lead_email}")
+
+
+def poll_auto_replies_once(since: float, now: float = None) -> int:
+    now = now or time.time()
+    data = _instantly("GET", "/emails", params={"email_type": "received", "limit": 50})
+    emails = data.get("items", []) if isinstance(data, dict) else data
+    posted = 0
+    for e in emails:
+        eid = e.get("id")
+        created = _ts(e.get("timestamp_created") or "")
+        lead_email = _bare_email(e.get("from_address_email") or e.get("lead") or "")
+        if not eid or eid in _poll_seen or created < since or not e.get("campaign_id"):
+            continue
+        if not lead_email or is_own_address(lead_email):
+            _poll_seen.add(eid)
+            continue
+        if now - created < 120:          # give Instantly's webhook time to arrive first
+            continue
+        _poll_seen.add(eid)
+        if _webhook_replies.get(lead_email, 0) >= created - 60:
+            continue                      # a webhook already produced a card for this reply
+        try:
+            post_auto_reply_card(e)
+            posted += 1
+            print(f"[poller] auto-reply card posted for {lead_email} ({e.get('subject', '')[:60]})")
+        except Exception as ex:
+            _poll_seen.discard(eid)
+            print(f"[poller] card failed for {lead_email}: {ex}")
+    return posted
+
+
+def _poller_loop():
+    since = time.time()   # only emails that arrive after startup; nothing older is re-posted
+    while True:
+        time.sleep(AUTO_POLL_SECONDS)
+        try:
+            poll_auto_replies_once(since)
+        except Exception as ex:
+            print(f"[poller] error: {ex}")
+
+
+def start_poller():
+    global _poller_started
+    if _poller_started or not (INSTANTLY_API_KEY and SLACK_WEBHOOK_URL) or AUTO_POLL_SECONDS <= 0:
+        return
+    _poller_started = True
+    threading.Thread(target=_poller_loop, daemon=True).start()
+
+
+start_poller()
+
+
 @app.route("/webhook/incoming", methods=["POST"])
 def incoming_reply():
     data = request.get_json(silent=True) or {}
@@ -538,6 +658,7 @@ def incoming_reply():
             threading.Thread(target=_attio_bg, args=(info,), daemon=True).start()
         return jsonify({"status": info["status"], "lead": lead_email, "event": event}), 200
 
+    _webhook_replies[lead_email] = time.time()
     reply_snippet = body.get("reply_text_snippet", "")
     reply_text = body.get("reply_text") or body.get("reply_html") or reply_snippet
     campaign_name = body.get("campaign_name", "")
