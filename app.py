@@ -582,10 +582,21 @@ def post_auto_reply_card(e: dict) -> None:
     send_slack_message(blocks, text=f"Auto-reply from {lead_email}")
 
 
+def _webhook_deliveries() -> dict:
+    """lead_email -> list of times Instantly delivered a webhook for that lead (from Instantly's own log)."""
+    out: dict = {}
+    data = _instantly("GET", "/webhook-events", params={"limit": 100})
+    for ev in data.get("items", []) if isinstance(data, dict) else []:
+        if ev.get("success") and ev.get("lead_email"):
+            out.setdefault(ev["lead_email"].lower(), []).append(_ts(ev.get("timestamp_created") or ""))
+    return out
+
+
 def poll_auto_replies_once(since: float, now: float = None) -> int:
     now = now or time.time()
     data = _instantly("GET", "/emails", params={"email_type": "received", "limit": 50})
     emails = data.get("items", []) if isinstance(data, dict) else data
+    delivered = None
     posted = 0
     for e in emails:
         eid = e.get("id")
@@ -598,13 +609,18 @@ def poll_auto_replies_once(since: float, now: float = None) -> int:
             continue
         if now - created < 120:          # give Instantly's webhook time to arrive first
             continue
+        if delivered is None:
+            delivered = _webhook_deliveries()
         _poll_seen.add(eid)
-        if _webhook_replies.get(lead_email, 0) >= created - 60:
-            continue                      # a webhook already produced a card for this reply
+        # Instantly's log says it already sent a webhook for this lead around this email: the
+        # webhook produced the card, so skip. (Checked against Instantly, not process memory.)
+        if _webhook_replies.get(lead_email, 0) >= created - 60 or any(
+                created - 60 <= t <= created + 900 for t in delivered.get(lead_email, [])):
+            continue
         try:
             post_auto_reply_card(e)
             posted += 1
-            print(f"[poller] auto-reply card posted for {lead_email} ({e.get('subject', '')[:60]})")
+            print(f"[poller] auto-reply card posted for {lead_email} ({e.get('subject', '')[:60]})", flush=True)
         except Exception as ex:
             _poll_seen.discard(eid)
             print(f"[poller] card failed for {lead_email}: {ex}")
@@ -629,7 +645,9 @@ def start_poller():
     threading.Thread(target=_poller_loop, daemon=True).start()
 
 
-start_poller()
+@app.before_request
+def _ensure_poller():
+    start_poller()
 
 
 @app.route("/webhook/incoming", methods=["POST"])
